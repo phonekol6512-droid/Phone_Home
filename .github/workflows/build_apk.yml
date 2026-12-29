@@ -22,7 +22,7 @@ jobs:
           cache: true
       - uses: gradle/actions/setup-gradle@v4
       - run: flutter create --platforms=android --org com.qin.phonehome .
-      - name: Configure Launcher, Bluetooth battery ring, shake sensor, and AC status receiver
+      - name: Configure One UI style Launcher with live battery, Bluetooth headset battery, shake, and AC broadcast
         run: |
           python3 - << 'EOF'
           import math
@@ -58,6 +58,7 @@ jobs:
               main_kt = textwrap.dedent("""\
                   __PKG__
 
+                  import android.bluetooth.BluetoothAdapter
                   import android.bluetooth.BluetoothDevice
                   import android.bluetooth.BluetoothManager
                   import android.bluetooth.BluetoothProfile
@@ -73,7 +74,6 @@ jobs:
                   import android.hardware.SensorEvent
                   import android.hardware.SensorEventListener
                   import android.hardware.SensorManager
-                  import android.net.Uri
                   import android.os.BatteryManager
                   import android.os.Build
                   import android.provider.Settings
@@ -90,20 +90,29 @@ jobs:
                       private var sensorManager: SensorManager? = null
                       private var lastShakeMs = 0L
 
+                      private var btExtraBattery = -1
+                      private var acKnown = false
                       private var acPower = false
                       private var acRoom = "מזגן"
                       private var acTemp = 23
                       private var acMode = "cool"
 
-                      private val acReceiver = object : BroadcastReceiver() {
+                      private val liveReceiver = object : BroadcastReceiver() {
                           override fun onReceive(context: Context?, intent: Intent?) {
-                              if (intent?.action == "com.qin.phoneair.STATE_CHANGED") {
-                                  acPower = intent.getBooleanExtra("power", false)
-                                  acRoom = intent.getStringExtra("room") ?: "מזגן"
-                                  acTemp = intent.getIntExtra("temp", 23)
-                                  acMode = intent.getStringExtra("mode") ?: "cool"
-                                  runOnUiThread { channel?.invokeMethod("onStatusChanged", null) }
+                              when (intent?.action) {
+                                  "com.qin.phoneair.STATE_CHANGED" -> {
+                                      acKnown = true
+                                      acPower = intent.getBooleanExtra("power", false)
+                                      acRoom = intent.getStringExtra("room") ?: "מזגן"
+                                      acTemp = intent.getIntExtra("temp", 23)
+                                      acMode = intent.getStringExtra("mode") ?: "cool"
+                                  }
+                                  "android.bluetooth.device.action.BATTERY_LEVEL_CHANGED" -> {
+                                      val lvl = intent.getIntExtra("android.bluetooth.device.extra.BATTERY_LEVEL", -1)
+                                      if (lvl in 0..100) btExtraBattery = lvl
+                                  }
                               }
+                              runOnUiThread { channel?.invokeMethod("onStatusChanged", null) }
                           }
                       }
 
@@ -126,22 +135,23 @@ jobs:
                           }
                       }
 
-                      private fun readBluetoothBattery(): Triple<Boolean, Int, String> {
+                      private fun readBluetoothState(): Triple<Boolean, Int, String> {
                           return try {
                               val bm = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
                                   ?: return Triple(false, -1, "")
-                              val devices = bm.getConnectedDevices(BluetoothProfile.HEADSET) +
+                              val connected = bm.getConnectedDevices(BluetoothProfile.HEADSET) +
                                   bm.getConnectedDevices(BluetoothProfile.A2DP)
-                              val dev: BluetoothDevice = devices.firstOrNull()
+                              val dev: BluetoothDevice = connected.firstOrNull()
                                   ?: return Triple(false, -1, "")
-                              val level = try {
+                              val reflected = try {
                                   val m = dev.javaClass.getMethod("getBatteryLevel")
                                   (m.invoke(dev) as? Int) ?: -1
                               } catch (_: Exception) {
                                   -1
                               }
+                              val bat = if (reflected in 0..100) reflected else btExtraBattery
                               val name = try { dev.name ?: "אוזניות" } catch (_: Exception) { "אוזניות" }
-                              Triple(true, level, name)
+                              Triple(true, bat, name)
                           } catch (_: Exception) {
                               Triple(false, -1, "")
                           }
@@ -152,11 +162,16 @@ jobs:
                           val ch = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
                           channel = ch
 
-                          val filter = IntentFilter("com.qin.phoneair.STATE_CHANGED")
+                          val filter = IntentFilter().apply {
+                              addAction("com.qin.phoneair.STATE_CHANGED")
+                              addAction("android.bluetooth.device.action.BATTERY_LEVEL_CHANGED")
+                              addAction(BluetoothAdapter.ACTION_CONNECTION_STATE_CHANGED)
+                              addAction(Intent.ACTION_BATTERY_CHANGED)
+                          }
                           if (Build.VERSION.SDK_INT >= 33) {
-                              registerReceiver(acReceiver, filter, Context.RECEIVER_EXPORTED)
+                              registerReceiver(liveReceiver, filter, Context.RECEIVER_EXPORTED)
                           } else {
-                              registerReceiver(acReceiver, filter)
+                              registerReceiver(liveReceiver, filter)
                           }
 
                           sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
@@ -169,13 +184,19 @@ jobs:
                                   "getStatus" -> {
                                       val bm = getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
                                       val phoneBat = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
-                                      val (btConn, btBat, btName) = readBluetoothBattery()
+                                      val batIntent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                                      val status = batIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+                                      val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                                          status == BatteryManager.BATTERY_STATUS_FULL
+                                      val (btConn, btBat, btName) = readBluetoothState()
                                       result.success(
                                           mapOf(
                                               "battery" to phoneBat,
+                                              "charging" to charging,
                                               "btConnected" to btConn,
                                               "btBattery" to btBat,
                                               "btName" to btName,
+                                              "acKnown" to acKnown,
                                               "acPower" to acPower,
                                               "acRoom" to acRoom,
                                               "acTemp" to acTemp,
@@ -242,7 +263,7 @@ jobs:
                       override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
 
                       override fun onDestroy() {
-                          try { unregisterReceiver(acReceiver) } catch (_: Exception) {}
+                          try { unregisterReceiver(liveReceiver) } catch (_: Exception) {}
                           sensorManager?.unregisterListener(this)
                           super.onDestroy()
                       }
@@ -326,6 +347,6 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: Phone Home 2.0 APK
-          body: מסך בית מתקדם מבית פוֹן קוֹל עם טבעות סוללה לטלפון ולאוזניות Bluetooth, מחוות 3 אצבעות, ניעור, כספת וניהול מלא
+          name: Phone Home 3.0 APK
+          body: מסך בית נקי לחצי טאץ׳ ברוח One UI ללא סרגל תחתון, עם הסתרה מוחלטת של הכספת וההגדרות וטבעות סוללה חיות
           files: PhoneHome.apk
