@@ -1,0 +1,331 @@
+name: Build PhoneHome APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - uses: gradle/actions/setup-gradle@v4
+      - run: flutter create --platforms=android --org com.qin.phonehome .
+      - name: Configure Launcher, Bluetooth battery ring, shake sensor, and AC status receiver
+        run: |
+          python3 - << 'EOF'
+          import math
+          import re
+          import struct
+          import textwrap
+          import zlib
+          from pathlib import Path
+
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          txt = manifest.read_text(encoding="utf-8")
+          perms = (
+              '<uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"/>\n'
+              '    <uses-permission android:name="android.permission.BLUETOOTH"/>\n'
+              '    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>\n'
+              '    <application'
+          )
+          txt = txt.replace("<application", perms, 1)
+          txt = re.sub(r'android:label="[^"]*"', 'android:label="Phone Home"', txt, count=1)
+          home_cats = (
+              '<category android:name="android.intent.category.HOME"/>\n'
+              '                <category android:name="android.intent.category.DEFAULT"/>\n'
+              '                <category android:name="android.intent.category.LAUNCHER"/>'
+          )
+          txt = txt.replace('<category android:name="android.intent.category.LAUNCHER"/>', home_cats, 1)
+          manifest.write_text(txt, encoding="utf-8")
+
+          kt_files = list(Path("android/app/src/main/kotlin").rglob("MainActivity.kt"))
+          if kt_files:
+              kt_path = kt_files[0]
+              pkg_m = re.search(r"^package\s+([^\s]+)", kt_path.read_text(encoding="utf-8"), re.M)
+              pkg_line = f"package {pkg_m.group(1)}" if pkg_m else "package com.qin.phonehome"
+              main_kt = textwrap.dedent("""\
+                  __PKG__
+
+                  import android.bluetooth.BluetoothDevice
+                  import android.bluetooth.BluetoothManager
+                  import android.bluetooth.BluetoothProfile
+                  import android.content.BroadcastReceiver
+                  import android.content.Context
+                  import android.content.Intent
+                  import android.content.IntentFilter
+                  import android.graphics.Bitmap
+                  import android.graphics.Canvas
+                  import android.graphics.drawable.BitmapDrawable
+                  import android.graphics.drawable.Drawable
+                  import android.hardware.Sensor
+                  import android.hardware.SensorEvent
+                  import android.hardware.SensorEventListener
+                  import android.hardware.SensorManager
+                  import android.net.Uri
+                  import android.os.BatteryManager
+                  import android.os.Build
+                  import android.provider.Settings
+                  import android.util.Base64
+                  import io.flutter.embedding.android.FlutterActivity
+                  import io.flutter.embedding.engine.FlutterEngine
+                  import io.flutter.plugin.common.MethodChannel
+                  import java.io.ByteArrayOutputStream
+                  import kotlin.math.sqrt
+
+                  class MainActivity : FlutterActivity(), SensorEventListener {
+                      private val CHANNEL = "com.qin.phonehome/launcher"
+                      private var channel: MethodChannel? = null
+                      private var sensorManager: SensorManager? = null
+                      private var lastShakeMs = 0L
+
+                      private var acPower = false
+                      private var acRoom = "מזגן"
+                      private var acTemp = 23
+                      private var acMode = "cool"
+
+                      private val acReceiver = object : BroadcastReceiver() {
+                          override fun onReceive(context: Context?, intent: Intent?) {
+                              if (intent?.action == "com.qin.phoneair.STATE_CHANGED") {
+                                  acPower = intent.getBooleanExtra("power", false)
+                                  acRoom = intent.getStringExtra("room") ?: "מזגן"
+                                  acTemp = intent.getIntExtra("temp", 23)
+                                  acMode = intent.getStringExtra("mode") ?: "cool"
+                                  runOnUiThread { channel?.invokeMethod("onStatusChanged", null) }
+                              }
+                          }
+                      }
+
+                      private fun drawableToBase64(d: Drawable): String {
+                          return try {
+                              val bmp = if (d is BitmapDrawable && d.bitmap != null) {
+                                  Bitmap.createScaledBitmap(d.bitmap, 72, 72, true)
+                              } else {
+                                  val b = Bitmap.createBitmap(72, 72, Bitmap.Config.ARGB_8888)
+                                  val c = Canvas(b)
+                                  d.setBounds(0, 0, 72, 72)
+                                  d.draw(c)
+                                  b
+                              }
+                              val out = ByteArrayOutputStream()
+                              bmp.compress(Bitmap.CompressFormat.PNG, 90, out)
+                              Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                          } catch (_: Exception) {
+                              ""
+                          }
+                      }
+
+                      private fun readBluetoothBattery(): Triple<Boolean, Int, String> {
+                          return try {
+                              val bm = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+                                  ?: return Triple(false, -1, "")
+                              val devices = bm.getConnectedDevices(BluetoothProfile.HEADSET) +
+                                  bm.getConnectedDevices(BluetoothProfile.A2DP)
+                              val dev: BluetoothDevice = devices.firstOrNull()
+                                  ?: return Triple(false, -1, "")
+                              val level = try {
+                                  val m = dev.javaClass.getMethod("getBatteryLevel")
+                                  (m.invoke(dev) as? Int) ?: -1
+                              } catch (_: Exception) {
+                                  -1
+                              }
+                              val name = try { dev.name ?: "אוזניות" } catch (_: Exception) { "אוזניות" }
+                              Triple(true, level, name)
+                          } catch (_: Exception) {
+                              Triple(false, -1, "")
+                          }
+                      }
+
+                      override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                          super.configureFlutterEngine(flutterEngine)
+                          val ch = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
+                          channel = ch
+
+                          val filter = IntentFilter("com.qin.phoneair.STATE_CHANGED")
+                          if (Build.VERSION.SDK_INT >= 33) {
+                              registerReceiver(acReceiver, filter, Context.RECEIVER_EXPORTED)
+                          } else {
+                              registerReceiver(acReceiver, filter)
+                          }
+
+                          sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+                          sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let { accel ->
+                              sensorManager?.registerListener(this, accel, SensorManager.SENSOR_DELAY_UI)
+                          }
+
+                          ch.setMethodCallHandler { call, result ->
+                              when (call.method) {
+                                  "getStatus" -> {
+                                      val bm = getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+                                      val phoneBat = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
+                                      val (btConn, btBat, btName) = readBluetoothBattery()
+                                      result.success(
+                                          mapOf(
+                                              "battery" to phoneBat,
+                                              "btConnected" to btConn,
+                                              "btBattery" to btBat,
+                                              "btName" to btName,
+                                              "acPower" to acPower,
+                                              "acRoom" to acRoom,
+                                              "acTemp" to acTemp,
+                                              "acMode" to acMode
+                                          )
+                                      )
+                                  }
+                                  "getApps" -> {
+                                      Thread {
+                                          val pm = packageManager
+                                          val intent = Intent(Intent.ACTION_MAIN, null).apply {
+                                              addCategory(Intent.CATEGORY_LAUNCHER)
+                                          }
+                                          val resolved = pm.queryIntentActivities(intent, 0)
+                                          val seen = HashSet<String>()
+                                          val out = ArrayList<Map<String, String>>()
+                                          for (ri in resolved) {
+                                              val pkg = ri.activityInfo.packageName
+                                              if (!seen.add(pkg)) continue
+                                              val label = ri.loadLabel(pm)?.toString() ?: pkg
+                                              val icon = drawableToBase64(ri.loadIcon(pm))
+                                              out.add(mapOf("pkg" to pkg, "label" to label, "icon" to icon))
+                                          }
+                                          runOnUiThread { result.success(out) }
+                                      }.start()
+                                  }
+                                  "launchApp" -> {
+                                      val pkg = call.argument<String>("pkg") ?: ""
+                                      val launch = packageManager.getLaunchIntentForPackage(pkg)
+                                      if (launch != null) {
+                                          launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                          startActivity(launch)
+                                          result.success(true)
+                                      } else {
+                                          result.success(false)
+                                      }
+                                  }
+                                  "openHomeChooser" -> {
+                                      try {
+                                          startActivity(Intent(Settings.ACTION_HOME_SETTINGS))
+                                          result.success(true)
+                                      } catch (_: Exception) {
+                                          result.success(false)
+                                      }
+                                  }
+                                  else -> result.notImplemented()
+                              }
+                          }
+                      }
+
+                      override fun onSensorChanged(event: SensorEvent?) {
+                          if (event?.sensor?.type != Sensor.TYPE_ACCELEROMETER) return
+                          val x = event.values[0] / SensorManager.GRAVITY_EARTH
+                          val y = event.values[1] / SensorManager.GRAVITY_EARTH
+                          val z = event.values[2] / SensorManager.GRAVITY_EARTH
+                          val gForce = sqrt((x * x + y * y + z * z).toDouble())
+                          val now = System.currentTimeMillis()
+                          if (gForce > 2.55 && now - lastShakeMs > 1400L) {
+                              lastShakeMs = now
+                              runOnUiThread { channel?.invokeMethod("onShake", null) }
+                          }
+                      }
+
+                      override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+
+                      override fun onDestroy() {
+                          try { unregisterReceiver(acReceiver) } catch (_: Exception) {}
+                          sensorManager?.unregisterListener(this)
+                          super.onDestroy()
+                      }
+                  }
+              """).replace("__PKG__", pkg_line)
+              kt_path.write_text(main_kt, encoding="utf-8")
+
+          def render_phonekol_icon(size: int) -> bytes:
+              def chunk(ctype: bytes, data: bytes) -> bytes:
+                  crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+                  return struct.pack("!I", len(data)) + ctype + data + struct.pack("!I", crc)
+
+              cx = cy = size / 2.0
+              s = size / 64.0
+              bars = [
+                  (-12.0 * s, 9.0 * s),
+                  (-6.0 * s, 16.0 * s),
+                  (0.0, 21.0 * s),
+                  (6.0 * s, 14.0 * s),
+                  (12.0 * s, 8.0 * s),
+              ]
+              rows = bytearray()
+              for y in range(size):
+                  rows.append(0)
+                  for x in range(size):
+                      dx = (x + 0.5) - cx
+                      dy = (y + 0.5) - cy
+                      d = math.hypot(dx, dy)
+                      r, g, b, a = 4, 7, 13, 255
+                      if d <= 29.0 * s:
+                          t = y / max(1, size - 1)
+                          r = int(15 * (1 - t) + 5 * t)
+                          g = int(28 * (1 - t) + 9 * t)
+                          b = int(52 * (1 - t) + 18 * t)
+                      if abs(d - 23.0 * s) <= 2.2 * s:
+                          t = (dx + 23.0 * s) / (46.0 * s)
+                          r = int(56 * (1 - t) + 129 * t)
+                          g = int(189 * (1 - t) + 140 * t)
+                          b = int(248 * (1 - t) + 248 * t)
+                      for bx, half_h in bars:
+                          if abs(dx - bx) <= 1.9 * s and abs(dy) <= half_h:
+                              t = (dy + half_h) / max(1.0, 2.0 * half_h)
+                              r = int(129 * (1 - t) + 56 * t)
+                              g = int(140 * (1 - t) + 189 * t)
+                              b = int(248 * (1 - t) + 248 * t)
+                      rows.extend((r, g, b, a))
+
+              ihdr = struct.pack("!IIBBBBB", size, size, 8, 6, 0, 0, 0)
+              return (
+                  b"\x89PNG\r\n\x1a\n"
+                  + chunk(b"IHDR", ihdr)
+                  + chunk(b"IDAT", zlib.compress(bytes(rows), 6))
+                  + chunk(b"IEND", b"")
+              )
+
+          res_root = Path("android/app/src/main/res")
+          for folder, px in [
+              ("mipmap-mdpi", 48),
+              ("mipmap-hdpi", 72),
+              ("mipmap-xhdpi", 96),
+              ("mipmap-xxhdpi", 144),
+              ("mipmap-xxxhdpi", 192),
+          ]:
+              out_dir = res_root / folder
+              out_dir.mkdir(parents=True, exist_ok=True)
+              icon = render_phonekol_icon(px)
+              (out_dir / "ic_launcher.png").write_bytes(icon)
+              (out_dir / "ic_launcher_round.png").write_bytes(icon)
+          EOF
+          mkdir -p "$HOME/.android"
+          rm -f "$HOME/.android/debug.keystore"
+          keytool -genkeypair -noprompt \
+            -keystore "$HOME/.android/debug.keystore" \
+            -alias androiddebugkey \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass android -keypass android \
+            -dname "CN=PhoneHome, O=PhoneKol, L=Jerusalem, C=IL"
+      - run: flutter pub get
+      - run: flutter build apk --release --target-platform android-arm64
+      - run: cp build/app/outputs/flutter-apk/app-release.apk PhoneHome.apk
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Phone Home 2.0 APK
+          body: מסך בית מתקדם מבית פוֹן קוֹל עם טבעות סוללה לטלפון ולאוזניות Bluetooth, מחוות 3 אצבעות, ניעור, כספת וניהול מלא
+          files: PhoneHome.apk
